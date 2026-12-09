@@ -89,3 +89,48 @@ class TestGetRowsNaNSerialization:
             data = response.get_json()
             assert data["rows"][0]["status_class"] == "white"
             assert data["rows"][0]["row_id"] == 1
+
+
+class TestBrokenRules:
+    """If rules.py can't load or run, rows must be "unchecked", never "pass"."""
+
+    DF = pd.DataFrame({
+        "row_id": [1, 2],
+        "timestamp": ["2026-01-01T10:00:00", "2026-01-01T10:01:00"],
+        "customer_id": ["CUST0001", "CUST0002"],
+        "order_amount": [10.0, 20.0],
+        "status": ["NEW", "PAID"],
+    })
+
+    def setup_method(self):
+        self.client = app.test_client()
+        self._saved_rules = sys.modules.pop("rules", None)
+
+    def teardown_method(self):
+        sys.modules.pop("rules", None)
+        if self._saved_rules is not None:
+            sys.modules["rules"] = self._saved_rules
+        sys.path[:] = [p for p in sys.path if p != self._rules_dir]
+
+    def _use_rules(self, tmp_path, source):
+        (tmp_path / "rules.py").write_text(source)
+        self._rules_dir = str(tmp_path)
+        sys.path.insert(0, self._rules_dir)
+
+    def test_syntax_error_marks_rows_unchecked(self, tmp_path):
+        self._use_rules(tmp_path, "def get_failures(suite):\n    x = foo(\n    return suite\n")
+        with patch("app.read_db", return_value=self.DF):
+            data = self.client.get("/data/validate").get_json()
+        assert set(data["results"].values()) == {"unchecked"}
+        assert data["rules_error"].startswith("line ")
+        assert data["stats"]["passed"] is None
+        assert data["stats"]["errors"] is None
+        assert data["stats"]["error_rate"] is None
+        assert data["stats"]["total"] == 2
+
+    def test_runtime_error_reports_rules_line(self, tmp_path):
+        self._use_rules(tmp_path, "def get_failures(suite):\n    return undefined_name\n\ndef get_warnings(suite):\n    return suite\n")
+        with patch("app.read_db", return_value=self.DF):
+            data = self.client.get("/data/validate").get_json()
+        assert set(data["results"].values()) == {"unchecked"}
+        assert data["rules_error"].startswith("line 2: NameError")

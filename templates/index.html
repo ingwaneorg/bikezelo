@@ -102,6 +102,7 @@
     tbody tr.green { background: #0a2a0a; color: #00ff88; }
     tbody tr.amber { background: #2a1a00; color: #ffaa00; }
     tbody tr.red   { background: #2a0a0a; color: #ff4444; }
+    tbody tr.grey  { background: #1a1a1a; color: #777777; }
 
     tbody td {
       padding: 5px 12px;
@@ -119,6 +120,7 @@
     tr.green .status-dot { background: #00ff88; }
     tr.amber .status-dot { background: #ffaa00; }
     tr.red   .status-dot { background: #ff4444; }
+    tr.grey  .status-dot { background: #777777; }
 
     /* RIGHT - stats */
     .stats-panel {
@@ -194,6 +196,17 @@
       animation: pulse 1s ease-in-out infinite;
     }
 
+    #rules-banner {
+      display: none;
+      background: #ff4444;
+      color: #fff;
+      padding: 10px 20px;
+      font-size: 1em;
+      font-weight: bold;
+      text-align: center;
+      letter-spacing: 1px;
+    }
+
     footer {
       background: #111;
       border-top: 1px solid #333;
@@ -211,6 +224,10 @@
   <h1>⚡ BIKEZELO ~ TechMart Pipeline Monitor</h1>
   <span><span id="vm-name">VM: {{ vm_name }}</span><span id="clock">--:--:--</span></span>
 </header>
+
+<div id="rules-banner">
+  !! rules.py has an error - <span id="rules-error-text"></span> - rows are NOT being checked
+</div>
 
 <div id="incident-banner">
   !! INCIDENT DETECTED — error rate above <span id="incident-threshold"></span> · started <span id="incident-time"></span>
@@ -342,6 +359,7 @@
     if (state === "fail") return "red";
     if (state === "warn") return "amber";
     if (state === "pass") return "green";
+    if (state === "unchecked") return "grey";
     return "white";
   }
 
@@ -350,6 +368,7 @@
     if (state === "fail") return "FAIL";
     if (state === "warn") return "WARN";
     if (state === "pass") return "PASS";
+    if (state === "unchecked") return "UNCHECKED";
     return "pending";
   }
 
@@ -427,16 +446,26 @@
         });
 
         // Update stats
+        // If rules.py is broken, nothing was checked: show "-" rather than 0
         const s = data.stats;
+        const broken = !!data.rules_error;
+        const show = v => (broken || v === null || v === undefined) ? '-' : v;
         document.getElementById('stat-total').textContent    = s.total;
-        document.getElementById('stat-passed').textContent   = s.passed;
-        document.getElementById('stat-warnings').textContent = s.warnings;
-        document.getElementById('stat-errors').textContent   = s.errors;
-        document.getElementById('stat-error-rate').textContent = `${s.error_rate}%`;
+        document.getElementById('stat-passed').textContent   = show(s.passed);
+        document.getElementById('stat-warnings').textContent = show(s.warnings);
+        document.getElementById('stat-errors').textContent   = show(s.errors);
+        document.getElementById('stat-error-rate').textContent =
+          broken ? '-' : `${s.error_rate}%`;
+
+        // Rules-broken banner
+        document.getElementById('rules-banner').style.display = broken ? 'block' : 'none';
+        document.getElementById('rules-error-text').textContent = broken ? data.rules_error : '';
 
         // Trend arrow — compare current error rate to previous validation
         const trendEl = document.getElementById('trend-arrow');
-        if (prevErrorRate !== null) {
+        if (broken) {
+          trendEl.textContent = '→'; trendEl.style.color = '#e0e0e0';
+        } else if (prevErrorRate !== null) {
           if (s.error_rate > prevErrorRate + 1) {
             trendEl.textContent = '↑'; trendEl.style.color = '#ff4444';
           } else if (s.error_rate < prevErrorRate - 1) {
@@ -445,11 +474,11 @@
             trendEl.textContent = '→'; trendEl.style.color = '#e0e0e0';
           }
         }
-        prevErrorRate = s.error_rate;
+        prevErrorRate = broken ? null : s.error_rate;
 
         // SLA indicator
         const slaEl = document.getElementById('sla-status');
-        if (s.total === 0) {
+        if (broken || s.total === 0) {
           slaEl.textContent = '-';
           slaEl.style.color = '#e0e0e0';
         } else if (s.error_rate <= SLA_TARGET) {
@@ -462,7 +491,7 @@
 
         // Incident banner
         const banner = document.getElementById('incident-banner');
-        if (s.error_rate >= INCIDENT_THRESHOLD) {
+        if (!broken && s.error_rate >= INCIDENT_THRESHOLD) {
           if (!incidentStartTime) {
             incidentStartTime = new Date().toLocaleTimeString();
             document.getElementById('incident-time').textContent = incidentStartTime;
@@ -480,20 +509,25 @@
         document.getElementById('forecast-hour').textContent =
           `${f.forecast_per_hour} / hr`;
 
-        const errorRate = s.total > 0
-          ? (s.errors / s.total) * f.forecast_per_hour
-          : 0;
-        document.getElementById('forecast-errors').textContent =
-          `~${Math.round(errorRate)} / hr`;
+        if (broken) {
+          document.getElementById('forecast-errors').textContent = '-';
+          document.getElementById('forecast-warnings').textContent = '-';
+        } else {
+          const errorRate = s.total > 0
+            ? (s.errors / s.total) * f.forecast_per_hour
+            : 0;
+          document.getElementById('forecast-errors').textContent =
+            `~${Math.round(errorRate)} / hr`;
 
-        const warningRate = s.total > 0
-          ? (s.warnings / s.total) * f.forecast_per_hour
-          : 0;
-        document.getElementById('forecast-warnings').textContent =
-          `~${Math.round(warningRate)} / hr`;
+          const warningRate = s.total > 0
+            ? (s.warnings / s.total) * f.forecast_per_hour
+            : 0;
+          document.getElementById('forecast-warnings').textContent =
+            `~${Math.round(warningRate)} / hr`;
+        }
 
         const validationStatusEl = document.getElementById('validation-status');
-        if (data.rules_error) {
+        if (broken) {
           validationStatusEl.textContent = `Rules error: ${data.rules_error}`;
           validationStatusEl.style.color = '#ff4444';
         } else {
@@ -501,10 +535,15 @@
           validationStatusEl.style.color = '';
         }
 
-        document.getElementById('rules-status').innerHTML =
-          s.errors === 0 && s.warnings === 0
-            ? 'No rules active'
-            : `Catching:<br><br>* ${s.errors} error(s)<br>* ${s.warnings} warning(s)`;
+        const rulesStatusEl = document.getElementById('rules-status');
+        if (broken) {
+          rulesStatusEl.textContent = 'rules.py has an error - fix it and save';
+        } else {
+          rulesStatusEl.innerHTML =
+            s.errors === 0 && s.warnings === 0
+              ? 'No rules active'
+              : `Catching:<br><br>* ${s.errors} error(s)<br>* ${s.warnings} warning(s)`;
+        }
       })
       .catch(() => {
         document.getElementById('validation-status').textContent =

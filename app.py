@@ -17,6 +17,7 @@ import logging
 import math
 import sys
 import threading
+import traceback
 
 from qapha_ping import ping_qapha, vm_name
 
@@ -128,8 +129,9 @@ def _run_suite(context, df, batch_definition, suite, definition_name):
 def run_validation(df):
     """
     Run both GE suites against the whole DataFrame.
-    Returns a dict of row_id -> "pass", "warn", or "fail".
-    Fail takes priority over warn.
+    Returns (results, rules_error): results is a dict of row_id -> "pass", "warn",
+    or "fail" (fail takes priority over warn). If rules.py can't be loaded or run,
+    every row is "unchecked" and rules_error describes the problem.
     """
     if df.empty:
         return {}
@@ -175,8 +177,26 @@ def run_validation(df):
         return results, None
 
     except Exception as e:
-        logger.error("Validation error: %s", e)
-        return {int(row_id): "pass" for row_id in df["row_id"].dropna()}, str(e)
+        message = describe_rules_error(e)
+        logger.error("Validation error: %s", message)
+        # Fail loud, not open: these rows were not checked, so don't call them "pass"
+        return {int(row_id): "unchecked" for row_id in df["row_id"].dropna()}, message
+
+
+def describe_rules_error(e):
+    """
+    Turn an exception from loading/running rules.py into a short message
+    that points the student at the line to fix.
+    """
+    if isinstance(e, SyntaxError) and e.filename and e.filename.endswith("rules.py"):
+        return f"line {e.lineno}: {e.msg}"
+
+    # Runtime error - report the deepest frame inside rules.py, if any
+    rules_frames = [f for f in traceback.extract_tb(e.__traceback__) if f.filename.endswith("rules.py")]
+    if rules_frames:
+        return f"line {rules_frames[-1].lineno}: {type(e).__name__}: {e}"
+
+    return f"{type(e).__name__}: {e}"
 
 
 def calculate_forecast(df):
@@ -254,16 +274,21 @@ def get_validation():
     results, rules_error = run_validation(df)
 
     total = len(results)
-    passed = sum(1 for v in results.values() if v == "pass")
-    warnings = sum(1 for v in results.values() if v == "warn")
-    errors = sum(1 for v in results.values() if v == "fail")
-    error_rate = round((errors / total) * 100, 1) if total > 0 else 0.0
+    if rules_error:
+        # Rules didn't run - there are no counts, so send None ("-") rather than 0
+        passed = warnings = errors = error_rate = None
+    else:
+        passed = sum(1 for v in results.values() if v == "pass")
+        warnings = sum(1 for v in results.values() if v == "warn")
+        errors = sum(1 for v in results.values() if v == "fail")
+        error_rate = round((errors / total) * 100, 1) if total > 0 else 0.0
 
     global _sla_breached
-    breached_now = error_rate > SLA_ERROR_RATE_THRESHOLD
-    if breached_now and not _sla_breached:
-        ping_qapha_sla_breach(error_rate, total, errors)
-    _sla_breached = breached_now
+    if error_rate is not None:  # None = rules.py broken, rate unknown: leave breach state as is
+        breached_now = error_rate > SLA_ERROR_RATE_THRESHOLD
+        if breached_now and not _sla_breached:
+            ping_qapha_sla_breach(error_rate, total, errors)
+        _sla_breached = breached_now
 
     forecast = calculate_forecast(df)
 
